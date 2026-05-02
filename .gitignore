@@ -1,0 +1,18 @@
+# Datasets
+FERPlus/
+Text Recognition Dataset/
+emnist_data/
+Advanced Handwriting Dataset/
+
+# Models
+*.onnx
+*.onnx.data
+
+# Environment
+venv/
+
+# Large files
+*.csv
+*.zip
+*.parquet
+*.ubyte
