@@ -1,33 +1,18 @@
 """
-Guided Air Writer — Letter by Letter Mode
-==========================================
-Shows one box at a time. You write ONE letter inside it.
-Press SPACE to confirm and move to next letter.
-Press BACKSPACE to redo the last letter.
-Press S when done to recognise all letters.
-
-This eliminates segmentation entirely — each letter is
-captured cleanly in isolation.
-
-Controls
---------
-  Index finger UP = draw inside the box
-  SPACE           = confirm letter, next box
-  BACKSPACE       = redo current letter
-  S               = finish and recognise text
-  C               = clear all and restart
-  Q               = quit
-
-Install
--------
-  pip install mediapipe opencv-python numpy scipy onnxruntime
+Guided Air Writer — Fixed Drawing + Recognition
+================================================
+Key fixes:
+  - Aggressive Kalman-style exponential smoothing on finger position
+  - Minimum distance threshold prevents jitter dots
+  - Stroke rendered with anti-aliased thick lines for clean appearance
+  - Canvas drawn at 400x400 internally, resized to 28x28 for model
+  - Velocity-based drawing: only draws when finger actually moving
 """
 
 import cv2
 import mediapipe as mp
 import numpy as np
 from collections import deque
-from scipy.signal import savgol_filter
 from datetime import datetime
 import os
 import time
@@ -44,22 +29,28 @@ from mediapipe.tasks.python.vision.core.vision_task_running_mode import VisionTa
 CAMERA_INDEX       = 0
 FRAME_W            = 1280
 FRAME_H            = 720
-BRUSH_THICKNESS    = 6
+BRUSH_THICKNESS    = 12        # thick brush on 400x400 canvas
 MIN_DETECTION_CONF = 0.60
 MIN_PRESENCE_CONF  = 0.55
 MIN_TRACKING_CONF  = 0.55
-SMOOTH_WINDOW      = 7
-SMOOTH_POLY        = 2
-BUFFER_SIZE        = 32
-MIN_MOVE_PX        = 3
-GRACE_FRAMES       = 6
+GRACE_FRAMES       = 20        # generous grace period
 SAVE_DIR           = "air_drawings"
 
-# ── Letter box layout ──────────────────────────
-BOX_SIZE      = 200    # size of each letter box (square)
-BOX_Y         = 200    # top of the letter box row
-MAX_LETTERS   = 12     # max letters per line
-BOX_SPACING   = 220    # horizontal spacing between box centres
+# Canvas is 400x400 internally — gives model much more detail
+CANVAS_SIZE  = 400
+BOX_SIZE     = 200             # display size on screen
+BOX_Y        = 200
+MAX_LETTERS  = 12
+BOX_SPACING  = 220
+
+# Smoothing — EMA (exponential moving average)
+# Alpha closer to 0 = smoother but more lag
+# Alpha closer to 1 = less smooth but more responsive
+EMA_ALPHA          = 0.15      # tuned for balance of smooth vs responsive
+
+# Minimum pixels finger must move (on 1280px frame) before we draw
+# Prevents jitter dots when finger is held still
+MIN_DRAW_DIST      = 12         # pixels on frame
 
 MODEL_PATH = "hand_landmarker.task"
 MODEL_URL  = (
@@ -76,11 +67,67 @@ HAND_CONNECTIONS = [
     (13,17),(17,18),(18,19),(19,20),(0,17),
 ]
 
+# 36-class system: A-Z (covers visually identical lowercase too) + distinct lowercase
+# Merged pairs: c/C  f/F  m/M  o/O  p/P  s/S  u/U  v/V  w/W  x/X  z/Z
+DISTINCT_LOWER = list("abdeghijklnqrty")
 ALPHABET = list("ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+CONFUSION_BOOSTS = {
+    # Based on full A-Z test results + debug tile analysis
+    "T": [("L", 3.0), ("K", 2.5), ("R", 2.0), ("Y", 2.0)],  # T dominates everything
+    "M": [("E", 3.5), ("W", 2.0), ("N", 1.5)],               # M looks like E, W
+    "N": [("S", 3.5), ("Z", 2.0), ("W", 1.5)],               # N looks like S
+    "F": [("H", 3.0), ("K", 2.0)],                           # F looks like H, K
+    "I": [("H", 2.5)],                                        # I looks like H
+    "P": [("R", 2.5)],                                        # P looks like R
+    "G": [("S", 2.5), ("C", 1.5)],                           # G looks like S
+    "Q": [("O", 1.8), ("G", 1.5)],                           # Q looks like O
+    "J": [("U", 2.0), ("V", 1.5), ("D", 1.2)],               # J looks like U, V
+    "O": [("C", 1.5), ("D", 1.5)],                           # O looks like C, D
+    "S": [("Z", 1.5)],                                        # S looks like Z
+    "A": [("R", 1.5), ("D", 1.2)],                           # A looks like R
+    "D": [("P", 1.5), ("O", 1.2)],                           # D looks like P
+    "Z": [("S", 2.0)],                                        # Z looks like S
+    # lowercase
+    "g": [("q", 1.5), ("y", 1.2)],
+    "i": [("l", 1.5), ("j", 1.2)],
+    "l": [("i", 1.2), ("I", 1.2)],
+    "u": [("v", 0.8), ("n", 0.8)],
+    "v": [("u", 0.8)],
+    "n": [("s", 2.0), ("u", 0.8)],
+}
 
 
 # ──────────────────────────────────────────────
-#  MODEL
+#  EMA SMOOTHER
+# ──────────────────────────────────────────────
+class EMASmoother:
+    """
+    Exponential Moving Average smoother for 2D points.
+    Much better than Savitzky-Golay for real-time use because:
+    - No buffer needed — updates on every frame
+    - No lag accumulation
+    - Tunable with single alpha parameter
+    """
+    def __init__(self, alpha=EMA_ALPHA):
+        self.alpha = alpha
+        self.x = None
+        self.y = None
+
+    def update(self, x, y):
+        if self.x is None:
+            self.x, self.y = float(x), float(y)
+        else:
+            self.x = self.alpha * x + (1 - self.alpha) * self.x
+            self.y = self.alpha * y + (1 - self.alpha) * self.y
+        return int(self.x), int(self.y)
+
+    def reset(self):
+        self.x = None
+        self.y = None
+
+
+# ──────────────────────────────────────────────
+#  HELPERS
 # ──────────────────────────────────────────────
 def ensure_model():
     if not os.path.exists(MODEL_PATH):
@@ -88,119 +135,210 @@ def ensure_model():
         urllib.request.urlretrieve(MODEL_URL, MODEL_PATH)
         print(f"[OK] {MODEL_PATH}")
 
-
-# ──────────────────────────────────────────────
-#  HELPERS
-# ──────────────────────────────────────────────
 def finger_is_up(lm, f):
     return lm[TIP[f]].y < lm[PIP[f]].y
 
 def only_index_up(lm):
-    return (finger_is_up(lm,"index") and
-            not finger_is_up(lm,"middle") and
-            not finger_is_up(lm,"ring") and
-            not finger_is_up(lm,"pinky"))
-
-def smooth_pts(pts):
-    if len(pts) < SMOOTH_WINDOW:
-        return list(pts)
-    arr = np.array(pts, dtype=float)
-    try:
-        xs = savgol_filter(arr[:,0], SMOOTH_WINDOW, SMOOTH_POLY)
-        ys = savgol_filter(arr[:,1], SMOOTH_WINDOW, SMOOTH_POLY)
-        return [(int(x),int(y)) for x,y in zip(xs,ys)]
-    except:
-        return list(pts)
+    return (finger_is_up(lm, "index") and
+            not finger_is_up(lm, "middle") and
+            not finger_is_up(lm, "ring") and
+            not finger_is_up(lm, "pinky"))
 
 def draw_skeleton(frame, lms, fw, fh):
-    pts = [(int(l.x*fw), int(l.y*fh)) for l in lms]
-    for s,e in HAND_CONNECTIONS:
-        cv2.line(frame, pts[s], pts[e], (80,190,255), 1)
-    for i,pt in enumerate(pts):
-        cv2.circle(frame, pt, 5 if i in TIP.values() else 3,
-                   (255,255,255), -1)
+    pts = [(int(l.x * fw), int(l.y * fh)) for l in lms]
+    for s, e in HAND_CONNECTIONS:
+        cv2.line(frame, pts[s], pts[e], (80, 190, 255), 1)
+    for i, pt in enumerate(pts):
+        cv2.circle(frame, pt, 5 if i in TIP.values() else 3, (255, 255, 255), -1)
 
-
-# ──────────────────────────────────────────────
-#  LETTER BOX LAYOUT
-# ──────────────────────────────────────────────
-def get_box_rect(idx: int) -> tuple:
-    """
-    Returns (x1, y1, x2, y2) for the letter box at position idx.
-    Boxes are arranged in a row near the top of the screen.
-    """
-    # Centre boxes horizontally
-    total_width  = min(idx + 1, MAX_LETTERS) * BOX_SPACING
-    start_x      = max(30, (FRAME_W - MAX_LETTERS * BOX_SPACING) // 2)
-    cx           = start_x + idx * BOX_SPACING + BOX_SIZE // 2
-    cy           = BOX_Y + BOX_SIZE // 2
-    half         = BOX_SIZE // 2
+def get_box_rect(idx):
+    start_x = max(30, (FRAME_W - MAX_LETTERS * BOX_SPACING) // 2)
+    cx      = start_x + idx * BOX_SPACING + BOX_SIZE // 2
+    cy      = BOX_Y + BOX_SIZE // 2
+    half    = BOX_SIZE // 2
     return (cx - half, cy - half, cx + half, cy + half)
 
 
-def point_in_box(pt, box) -> bool:
-    x1, y1, x2, y2 = box
-    return x1 <= pt[0] <= x2 and y1 <= pt[1] <= y2
-
-
 # ──────────────────────────────────────────────
-#  ONNX INFERENCE (optional — if model available)
+#  HTR SESSION
 # ──────────────────────────────────────────────
 def load_htr_session():
     try:
         import onnxruntime as ort
-        if os.path.exists("emnist_cnn.onnx"):
+        if os.path.exists("my_style_cnn.onnx"):
             opts = ort.SessionOptions()
             opts.intra_op_num_threads = 2
-            sess = ort.InferenceSession("emnist_cnn.onnx",
-                                        sess_options=opts,
-                                        providers=["CPUExecutionProvider"])
+            sess = ort.InferenceSession(
+                "my_style_cnn.onnx",
+                sess_options=opts,
+                providers=["CPUExecutionProvider"]
+            )
             print("[OK] HTR model loaded.")
             return sess
-    except:
+    except Exception:
         pass
-    print("[~] HTR model not found — text recognition disabled.")
+    print("[~] HTR model not found.")
     return None
 
 
-def recognise_letter_canvas(canvas_bgr, session) -> tuple:
-    """Run EMNIST inference on a single letter canvas."""
-    if session is None:
-        return "?", 0.0
+# ──────────────────────────────────────────────
+#  PREPROCESSING
+# ──────────────────────────────────────────────
+def thin_strokes(binary):
+    """
+    Thin thick air-drawn strokes to match EMNIST thin stroke style.
+    Measures average stroke width and erodes down to ~1px.
+    """
+    dist = cv2.distanceTransform(binary, cv2.DIST_L2, 3)
+    if dist.max() == 0:
+        return binary
+    avg_radius = float(dist[dist > 0].mean())
+    erode_px   = max(1, int(avg_radius - 1.0))
+    kernel     = cv2.getStructuringElement(
+        cv2.MORPH_ELLIPSE, (2*erode_px+1, 2*erode_px+1)
+    )
+    thinned = cv2.erode(binary, kernel, iterations=1)
+    # Safety: if too much eroded, use lighter version
+    if thinned.sum() < binary.sum() * 0.15:
+        k2 = cv2.getStructuringElement(
+            cv2.MORPH_ELLIPSE, (erode_px+1, erode_px+1)
+        )
+        thinned = cv2.erode(binary, k2, iterations=1)
+    return thinned
 
-    import onnxruntime as ort
 
+def preprocess_for_emnist(canvas_bgr):
+    """
+    Canvas (400x400 BGR) → normalized 28x28 tensor for EMNIST model.
+    Includes stroke thinning to match EMNIST thin handwriting style.
+    """
     EMNIST_MEAN = 0.1736
     EMNIST_STD  = 0.3317
-    IMG_SIZE    = 28
 
-    gray    = cv2.cvtColor(canvas_bgr, cv2.COLOR_BGR2GRAY)
+    gray = cv2.cvtColor(canvas_bgr, cv2.COLOR_BGR2GRAY)
     _, binary = cv2.threshold(gray, 25, 255, cv2.THRESH_BINARY)
 
-    # Find content bounding box and centre it
+    # Close small gaps in strokes
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+    binary = cv2.morphologyEx(binary, cv2.MORPH_CLOSE, kernel)
+
     coords = cv2.findNonZero(binary)
     if coords is None:
-        return "?", 0.0
-    x, y, w, h = cv2.boundingRect(coords)
-    crop    = binary[y:y+h, x:x+w]
+        return None
 
-    # Pad to square
-    size   = max(h, w) + 20
+    # Tight crop around letter
+    x, y, w, h = cv2.boundingRect(coords)
+    crop = binary[y:y+h, x:x+w]
+
+    # Thin strokes to match EMNIST style
+    crop = thin_strokes(crop)
+
+    # Pad to square with 15% margin
+    margin = int(max(w, h) * 0.15)
+    size   = max(w, h) + margin * 2
     padded = np.zeros((size, size), dtype=np.uint8)
-    yp     = (size - h) // 2
-    xp     = (size - w) // 2
+    yp, xp = (size-h)//2, (size-w)//2
     padded[yp:yp+h, xp:xp+w] = crop
 
-    resized = cv2.resize(padded, (IMG_SIZE, IMG_SIZE))
-    norm    = (resized.astype(np.float32) / 255.0 - EMNIST_MEAN) / EMNIST_STD
-    tensor  = norm[np.newaxis, np.newaxis, :, :]
+    # Resize to 28x28
+    resized = cv2.resize(padded, (28, 28), interpolation=cv2.INTER_AREA)
 
-    inp     = session.get_inputs()[0].name
-    logits  = session.run(None, {inp: tensor})[0][0]
-    probs   = np.exp(logits - logits.max())
-    probs  /= probs.sum()
-    idx     = int(probs.argmax())
-    return ALPHABET[idx], float(probs[idx])
+    if resized.max() < 10:
+        return None
+
+    float_img  = resized.astype(np.float32) / 255.0
+    normalized = (float_img - EMNIST_MEAN) / EMNIST_STD
+    return normalized[np.newaxis, np.newaxis, :, :].astype(np.float32)
+
+
+def save_debug_tile(canvas_bgr, idx):
+    """Save raw canvas + preprocessed 28x28 for inspection."""
+    os.makedirs("debug_tiles", exist_ok=True)
+    raw = cv2.resize(canvas_bgr, (140, 140))
+    tensor = preprocess_for_emnist(canvas_bgr)
+    if tensor is not None:
+        tile = tensor[0, 0]
+        t_min, t_max = tile.min(), tile.max()
+        if t_max > t_min:
+            vis = ((tile - t_min) / (t_max - t_min) * 255).astype(np.uint8)
+        else:
+            vis = np.zeros((28, 28), dtype=np.uint8)
+        vis = cv2.resize(vis, (140, 140))
+        vis = cv2.cvtColor(vis, cv2.COLOR_GRAY2BGR)
+    else:
+        vis = np.zeros((140, 140, 3), dtype=np.uint8)
+    combined = np.hstack([raw, vis])
+    cv2.imwrite(f"debug_tiles/letter_{idx:02d}.png", combined)
+
+
+# ──────────────────────────────────────────────
+#  INFERENCE
+# ──────────────────────────────────────────────
+def recognise_top3(canvas_bgr, session):
+    if session is None:
+        return [("?", 0.0)] * 3
+
+    tensor = preprocess_for_emnist(canvas_bgr)
+    if tensor is None:
+        return [("?", 0.0)] * 3
+
+    inp    = session.get_inputs()[0].name
+    logits = session.run(None, {inp: tensor})[0][0]
+    probs  = np.exp(logits - logits.max())
+    probs /= probs.sum()
+    scores = {ALPHABET[i]: float(probs[i]) for i in range(26)}
+
+    # Confusion boosting
+    top1 = max(scores, key=scores.get)
+    if top1 in CONFUSION_BOOSTS:
+        for boost_char, mult in CONFUSION_BOOSTS[top1]:
+            if boost_char in scores:
+                scores[boost_char] = min(1.0, scores[boost_char] * mult)
+        total = sum(scores.values())
+        scores = {c: v/total for c, v in scores.items()}
+
+    return sorted(scores.items(), key=lambda x: x[1], reverse=True)[:3]
+
+
+# ──────────────────────────────────────────────
+#  TOP-3 PANEL
+# ──────────────────────────────────────────────
+def draw_top3_panel(frame, top3, preview_canvas):
+    fw, fh = frame.shape[1], frame.shape[0]
+    overlay = frame.copy()
+    cv2.rectangle(overlay, (0, 0), (fw, fh), (0, 0, 0), -1)
+    frame[:] = cv2.addWeighted(frame, 0.3, overlay, 0.7, 0)
+
+    cv2.putText(frame, "Which letter did you write?",
+                (fw//2 - 220, fh//2 - 180),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.9, (255, 255, 255), 2)
+
+    # Preview
+    psz = 150
+    preview = cv2.resize(preview_canvas, (psz, psz))
+    px, py = fw//2 - psz//2, fh//2 - 140
+    frame[py:py+psz, px:px+psz] = preview
+    cv2.rectangle(frame, (px-2, py-2), (px+psz+2, py+psz+2), (200, 200, 200), 2)
+
+    # 3 boxes
+    bw, bh, gap = 180, 160, 30
+    sx = fw//2 - (3*bw + 2*gap)//2
+    sy = fh//2 + 30
+    colors = [(0, 200, 100), (0, 160, 255), (200, 100, 255)]
+
+    for i, (char, conf) in enumerate(top3):
+        bx = sx + i * (bw + gap)
+        cv2.rectangle(frame, (bx, sy), (bx+bw, sy+bh), colors[i], -1)
+        cv2.rectangle(frame, (bx, sy), (bx+bw, sy+bh), (255, 255, 255), 2)
+        cv2.putText(frame, f"Press [{i+1}]",
+                    (bx+20, sy+28), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0,0,0), 1)
+        cv2.putText(frame, char,
+                    (bx+bw//2-30, sy+bh//2+20), cv2.FONT_HERSHEY_SIMPLEX, 3.0, (0,0,0), 4)
+        cv2.putText(frame, f"{conf*100:.0f}%",
+                    (bx+bw//2-25, sy+bh-15), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0,0,0), 1)
+
+    cv2.putText(frame, "BACKSPACE=redraw   M=type manually",
+                (fw//2-200, sy+bh+40), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (160,160,160), 1)
 
 
 # ──────────────────────────────────────────────
@@ -210,17 +348,16 @@ def run():
     ensure_model()
 
     options = HandLandmarkerOptions(
-        base_options = BaseOptions(model_asset_path=MODEL_PATH),
-        running_mode = VisionTaskRunningMode.VIDEO,
-        num_hands    = 1,
-        min_hand_detection_confidence = MIN_DETECTION_CONF,
-        min_hand_presence_confidence  = MIN_PRESENCE_CONF,
-        min_tracking_confidence       = MIN_TRACKING_CONF,
+        base_options=BaseOptions(model_asset_path=MODEL_PATH),
+        running_mode=VisionTaskRunningMode.VIDEO,
+        num_hands=1,
+        min_hand_detection_confidence=MIN_DETECTION_CONF,
+        min_hand_presence_confidence=MIN_PRESENCE_CONF,
+        min_tracking_confidence=MIN_TRACKING_CONF,
     )
     detector = HandLandmarker.create_from_options(options)
     htr_sess = load_htr_session()
 
-    # Camera
     print("Opening camera...")
     cap = None
     for backend in [cv2.CAP_DSHOW, cv2.CAP_ANY]:
@@ -241,264 +378,281 @@ def run():
         return
 
     print("\nGuided Air Writer ready.")
-    print("  Write ONE letter inside the ACTIVE box (orange)")
-    print("  SPACE = confirm + next  BACKSPACE = redo  S = recognise  Q = quit\n")
+    print("  Raise ONLY index finger to draw")
+    print("  SPACE=confirm  1/2/3=pick  BKSP=redo  S=done  C=clear  Q=quit\n")
 
-    # ── Per-letter state ──────────────────────────────────
-    letter_canvases  = []   # list of (canvas, recognised_char, confidence)
-    current_idx      = 0    # which box is active
-    current_canvas   = np.zeros((BOX_SIZE, BOX_SIZE, 3), dtype=np.uint8)
-    recognised_chars = []   # final recognised characters
+    # ── State ────────────────────────────────────────────────────────
+    letter_canvases  = []
+    recognised_chars = []
+    current_idx      = 0
+    # 400x400 internal canvas for better detail
+    current_canvas   = np.zeros((CANVAS_SIZE, CANVAS_SIZE, 3), dtype=np.uint8)
 
-    # Drawing state
-    pt_buffer     = deque(maxlen=BUFFER_SIZE)
-    prev_pt       = None
-    drawing       = False
-    grace_counter = 0
-    grace_active  = False
-    last_tip_pt   = None
-    frame_idx     = 0
-    result_text   = ""
-    show_result   = False
+    smoother      = EMASmoother(alpha=EMA_ALPHA)
+    prev_canvas_pt = None
+    drawing        = False
+    grace_counter  = 0
+    grace_active   = False
+    last_smooth_pt = None
+
+    result_text    = ""
+    show_result    = False
+    waiting_choice = False
+    waiting_manual = False
+    pending_top3   = []
+    pending_canvas = None
 
     while True:
         ret, frame = cap.read()
         if not ret or frame is None:
-            time.sleep(0.03)
+            time.sleep(0.01)
             continue
 
-        frame     = cv2.flip(frame, 1)
-        frame_idx += 1
-        h, w      = frame.shape[:2]
+        frame = cv2.flip(frame, 1)
+        fh, fw = frame.shape[:2]
 
-        # ── Hand detection ────────────────────────────────
-        rgb      = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-        mp_img   = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
-        result   = detector.detect_for_video(mp_img, frame_idx * 33)
+        # ── Hand detection ────────────────────────────────────────────
+        rgb    = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        mp_img = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
+        result = detector.detect_for_video(mp_img, int(time.time() * 1000))
 
         finger_detected = False
-        tip_pt          = None
+        raw_tip = None
 
-        if result.hand_landmarks:
+        if result.hand_landmarks and not waiting_choice:
             lms = result.hand_landmarks[0]
-            draw_skeleton(frame, lms, w, h)
-            ix = int(lms[TIP["index"]].x * w)
-            iy = int(lms[TIP["index"]].y * h)
-            tip_pt = (ix, iy)
-
+            draw_skeleton(frame, lms, fw, fh)
+            rx = int(lms[TIP["index"]].x * fw)
+            ry = int(lms[TIP["index"]].y * fh)
+            raw_tip = (rx, ry)
             if only_index_up(lms):
                 finger_detected = True
                 grace_counter   = GRACE_FRAMES
-                last_tip_pt     = tip_pt
 
-        # ── Grace period ──────────────────────────────────
-        was_active = drawing or grace_active
-        if finger_detected:
-            drawing = True; grace_active = False
-            cur_tip = tip_pt
-        elif was_active and grace_counter > 0:
+        # ── Smooth the tip position ───────────────────────────────────
+        if finger_detected and raw_tip:
+            smooth_tip = smoother.update(raw_tip[0], raw_tip[1])
+            last_smooth_pt = smooth_tip
+        elif grace_counter > 0 and last_smooth_pt:
             grace_counter -= 1
-            grace_active = True; drawing = False
-            cur_tip = last_tip_pt
+            grace_active = True
+            smooth_tip = last_smooth_pt
         else:
-            drawing = False; grace_active = False
-            prev_pt = None; pt_buffer.clear()
-            cur_tip = None
+            smooth_tip = None
+            grace_active = False
+            smoother.reset()
 
-        # ── Draw into current letter canvas ───────────────
-        active_box = get_box_rect(current_idx)
-        bx1, by1, bx2, by2 = active_box
+        # ── Decide draw/pause state ───────────────────────────────────
+        was_drawing = drawing
+        drawing = finger_detected
+        if not drawing and grace_counter > 0:
+            drawing = True  # grace period keeps drawing active
 
-        if (drawing or grace_active) and cur_tip is not None:
-            pt_buffer.append(cur_tip)
-            smoothed = smooth_pts(pt_buffer)
-            cur_pt   = smoothed[-1]
+        if not drawing and was_drawing:
+            # Just stopped drawing — reset prev point but keep canvas
+            prev_canvas_pt = None
 
-            # Map screen point to letter canvas coordinates
-            canvas_x = int((cur_pt[0] - bx1) * BOX_SIZE / (bx2 - bx1))
-            canvas_y = int((cur_pt[1] - by1) * BOX_SIZE / (by2 - by1))
+        # ── Map smooth tip → canvas coordinates ──────────────────────
+        if not waiting_choice and smooth_tip is not None:
+            bx1, by1, bx2, by2 = get_box_rect(current_idx)
+            box_w = bx2 - bx1
+            box_h = by2 - by1
+
+            # Map frame coords into 400x400 canvas
+            cx = int((smooth_tip[0] - bx1) / box_w * CANVAS_SIZE)
+            cy = int((smooth_tip[1] - by1) / box_h * CANVAS_SIZE)
             canvas_pt = (
-                max(0, min(BOX_SIZE-1, canvas_x)),
-                max(0, min(BOX_SIZE-1, canvas_y))
+                max(0, min(CANVAS_SIZE - 1, cx)),
+                max(0, min(CANVAS_SIZE - 1, cy)),
             )
 
-            if prev_pt is not None:
-                dist = np.hypot(canvas_pt[0]-prev_pt[0],
-                                canvas_pt[1]-prev_pt[1])
-                if dist >= MIN_MOVE_PX:
-                    cv2.line(current_canvas, prev_pt, canvas_pt,
-                             (255, 255, 255), BRUSH_THICKNESS)
-                    prev_pt = canvas_pt
-            else:
-                prev_pt = canvas_pt
+            if drawing:
+                if prev_canvas_pt is not None:
+                    dist = np.hypot(
+                        canvas_pt[0] - prev_canvas_pt[0],
+                        canvas_pt[1] - prev_canvas_pt[1]
+                    )
+                    # Only draw if finger moved enough — kills jitter dots
+                    if dist >= MIN_DRAW_DIST * (CANVAS_SIZE / fw):
+                        cv2.line(current_canvas,
+                                 prev_canvas_pt, canvas_pt,
+                                 (255, 255, 255), BRUSH_THICKNESS,
+                                 lineType=cv2.LINE_AA)
+                        prev_canvas_pt = canvas_pt
+                else:
+                    prev_canvas_pt = canvas_pt
 
-            # Fingertip dot on frame
-            col = (0,255,100) if finger_detected else (0,180,220)
-            cv2.circle(frame, cur_pt, 8,  col, -1)
-            cv2.circle(frame, cur_pt, 10, (255,255,255), 1)
+            # Draw cursor on frame
+            in_box = (bx1 <= smooth_tip[0] <= bx2 and by1 <= smooth_tip[1] <= by2)
+            col = (0, 255, 100) if (finger_detected and in_box) else (0, 120, 255)
+            cv2.circle(frame, smooth_tip, 10, col, -1)
+            cv2.circle(frame, smooth_tip, 12, (255, 255, 255), 2)
 
-        # ── Draw all letter boxes on frame ────────────────
-        # Draw completed letter boxes
-        for i, (cv2_canvas, char, conf) in enumerate(letter_canvases):
+        # ── Render completed boxes ────────────────────────────────────
+        for i, (cv_canvas, char, conf) in enumerate(letter_canvases):
             b = get_box_rect(i)
-            if b[0] < 0 or b[2] > FRAME_W:
+            if b[0] < 0 or b[2] > fw:
                 continue
-            x1,y1,x2,y2 = b
-
-            # Paste canvas into frame
-            thumb = cv2.resize(cv2_canvas, (BOX_SIZE, BOX_SIZE))
-            frame[y1:y2, x1:x2] = cv2.addWeighted(
-                frame[y1:y2, x1:x2], 0.3, thumb, 0.7, 0)
-
-            # Box border (green = confirmed)
-            cv2.rectangle(frame, (x1,y1), (x2,y2), (0,200,80), 2)
-
-            # Character label below box
-            label = f"{char} {conf*100:.0f}%" if char != "?" else "?"
+            x1, y1, x2, y2 = b
+            cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 0, 0), -1)
+            thumb = cv2.resize(cv_canvas, (BOX_SIZE, BOX_SIZE))
+            frame[y1:y2, x1:x2] = thumb
+            cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 200, 80), 2)
+            label = f"{char} {conf*100:.0f}%"
             cv2.putText(frame, label, (x1+5, y2+22),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.6,
-                        (0,230,100) if char != "?" else (100,100,200), 2)
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 230, 100), 2)
 
-        # Draw active (current) box
-        if current_idx < MAX_LETTERS and not show_result:
+        # ── Render active box ─────────────────────────────────────────
+        if current_idx < MAX_LETTERS and not show_result and not waiting_choice:
             b = get_box_rect(current_idx)
-            x1,y1,x2,y2 = b
-            if 0 <= x1 and x2 <= FRAME_W:
-                # Show current canvas in box
+            x1, y1, x2, y2 = b
+            if 0 <= x1 and x2 <= fw:
+                cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 0, 0), -1)
                 thumb = cv2.resize(current_canvas, (BOX_SIZE, BOX_SIZE))
-                frame[y1:y2, x1:x2] = cv2.addWeighted(
-                    frame[y1:y2, x1:x2], 0.2, thumb, 0.8, 0)
-
-                # Active box = orange border
-                cv2.rectangle(frame, (x1-2,y1-2), (x2+2,y2+2),
-                               (0,140,255), 3)
-
-                # Guide text inside box if empty
+                frame[y1:y2, x1:x2] = thumb
+                cv2.rectangle(frame, (x1-2, y1-2), (x2+2, y2+2), (0, 140, 255), 3)
                 if current_canvas.sum() == 0:
                     cv2.putText(frame, f"#{current_idx+1}",
                                 (x1+BOX_SIZE//2-15, y1+BOX_SIZE//2),
-                                cv2.FONT_HERSHEY_SIMPLEX, 1.0,
-                                (60,60,60), 2)
+                                cv2.FONT_HERSHEY_SIMPLEX, 1.0, (80, 80, 80), 2)
+                cv2.putText(frame, "Write here -> SPACE to confirm",
+                            (x1+5, y2+22), cv2.FONT_HERSHEY_SIMPLEX, 0.5,
+                            (0, 140, 255), 1)
 
-                # Instruction below active box
-                cv2.putText(frame, "Write here",
-                            (x1+5, y2+22),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.55,
-                            (0,140,255), 1)
+        # ── Top-3 panel ───────────────────────────────────────────────
+        if waiting_choice and pending_top3 and pending_canvas is not None:
+            draw_top3_panel(frame, pending_top3, pending_canvas)
 
-        # ── HUD ──────────────────────────────────────────
-        # Status
-        if drawing:
-            status, s_col = "DRAWING", (0,220,100)
-        elif grace_active:
-            status, s_col = "HOLDING", (0,180,220)
-        else:
-            status, s_col = "PAUSED",  (80,80,80)
-
-        cv2.rectangle(frame, (16,16), (180,46), s_col, -1)
-        cv2.putText(frame, f"  {status}", (18,38),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.62, (255,255,255), 2)
-
-        # Key hints
-        hints = "SPACE=confirm  BKSP=redo  S=done  C=clear  Q=quit"
-        cv2.putText(frame, hints, (16, h-16),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.45, (160,160,160), 1)
-
-        # Letter count
-        cv2.putText(frame,
-                    f"Letters: {len(letter_canvases)}/{MAX_LETTERS}",
-                    (16, h-40),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, (160,160,160), 1)
-
-        # Result text display
-        if show_result and result_text:
-            # Large result overlay at bottom
-            overlay = frame.copy()
-            cv2.rectangle(overlay, (0, h-120), (w, h), (20,20,20), -1)
-            frame = cv2.addWeighted(frame, 0.3, overlay, 0.7, 0)
-            cv2.putText(frame, f"Recognised: {result_text}",
-                        (20, h-60),
-                        cv2.FONT_HERSHEY_SIMPLEX, 1.2,
-                        (100,255,150), 3)
+        # ── HUD ───────────────────────────────────────────────────────
+        if not waiting_choice:
+            if drawing and finger_detected:
+                status, s_col = "DRAWING", (0, 220, 100)
+            elif drawing:
+                status, s_col = "HOLDING", (0, 180, 220)
+            else:
+                status, s_col = "PAUSED",  (60, 60, 60)
+            cv2.rectangle(frame, (16, 16), (190, 46), s_col, -1)
+            cv2.putText(frame, f"  {status}", (18, 38),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.62, (255, 255, 255), 2)
             cv2.putText(frame,
-                        "S=save result  C=clear all  Q=quit",
-                        (20, h-20),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.5,
-                        (160,160,160), 1)
+                        "SPACE=confirm  BKSP=redo  S=done  C=clear  Q=quit",
+                        (16, fh-16), cv2.FONT_HERSHEY_SIMPLEX, 0.45,
+                        (160, 160, 160), 1)
+            cv2.putText(frame, f"Letters: {len(letter_canvases)}/{MAX_LETTERS}",
+                        (16, fh-40), cv2.FONT_HERSHEY_SIMPLEX, 0.5,
+                        (160, 160, 160), 1)
+
+        if show_result and result_text:
+            overlay = frame.copy()
+            cv2.rectangle(overlay, (0, fh-120), (fw, fh), (20, 20, 20), -1)
+            frame = cv2.addWeighted(frame, 0.3, overlay, 0.7, 0)
+            cv2.putText(frame, f"Result: {result_text}",
+                        (20, fh-60), cv2.FONT_HERSHEY_SIMPLEX, 1.2,
+                        (100, 255, 150), 3)
 
         cv2.imshow("Guided Air Writer", frame)
-
-        # ── Keys ─────────────────────────────────────────
         key = cv2.waitKey(1) & 0xFF
 
+        # ── Key handling ──────────────────────────────────────────────
         if key in (ord("q"), 27):
             break
 
-        elif key == ord(" "):    # SPACE — confirm current letter
-            if current_canvas.sum() > 0 and current_idx < MAX_LETTERS:
-                # Recognise this letter
-                char, conf = recognise_letter_canvas(current_canvas, htr_sess)
-                letter_canvases.append((current_canvas.copy(), char, conf))
-                recognised_chars.append(char)
-                print(f"  Letter {current_idx+1}: {char} ({conf*100:.0f}%)")
+        elif key == ord(" ") and not waiting_choice:
+            if current_canvas.sum() > 0:
+                save_debug_tile(current_canvas, current_idx)
+                top3           = recognise_top3(current_canvas, htr_sess)
+                pending_top3   = top3
+                pending_canvas = cv2.resize(current_canvas, (BOX_SIZE, BOX_SIZE))
+                waiting_choice = True
+                print(f"  Top 3: {[(c, f'{p*100:.0f}%') for c, p in top3]}")
 
-                # Move to next letter
-                current_idx   += 1
-                current_canvas = np.zeros((BOX_SIZE, BOX_SIZE, 3),
-                                          dtype=np.uint8)
-                prev_pt        = None
-                pt_buffer.clear()
-                show_result    = False
+        elif waiting_choice and key in (ord("1"), ord("2"), ord("3")):
+            pick       = int(chr(key)) - 1
+            char, conf = pending_top3[pick]
+            letter_canvases.append((
+                cv2.resize(pending_canvas, (BOX_SIZE, BOX_SIZE)), char, conf
+            ))
+            recognised_chars.append(char)
+            print(f"  Letter {current_idx+1}: {char} ({conf*100:.0f}%) [#{pick+1}]")
+            current_idx    += 1
+            current_canvas  = np.zeros((CANVAS_SIZE, CANVAS_SIZE, 3), dtype=np.uint8)
+            prev_canvas_pt  = None
+            smoother.reset()
+            waiting_choice  = False
+            pending_top3    = []
+            pending_canvas  = None
 
-        elif key == 8:           # BACKSPACE — redo current letter
-            if letter_canvases:
+        elif waiting_choice and key == ord("m"):
+            waiting_manual = True
+            print("  Type the correct letter (a-z):")
+
+        elif waiting_choice and waiting_manual and ord("a") <= key <= ord("z"):
+            char = chr(key - 32)
+            letter_canvases.append((
+                cv2.resize(pending_canvas, (BOX_SIZE, BOX_SIZE)) if pending_canvas is not None
+                else np.zeros((BOX_SIZE, BOX_SIZE, 3), dtype=np.uint8),
+                char, 1.0
+            ))
+            recognised_chars.append(char)
+            print(f"  Letter {current_idx+1}: {char} [manual]")
+            current_idx    += 1
+            current_canvas  = np.zeros((CANVAS_SIZE, CANVAS_SIZE, 3), dtype=np.uint8)
+            prev_canvas_pt  = None
+            smoother.reset()
+            waiting_choice  = False
+            waiting_manual  = False
+            pending_top3    = []
+            pending_canvas  = None
+
+        elif key == 8:  # BACKSPACE
+            if waiting_choice:
+                waiting_choice = False
+                waiting_manual = False
+                pending_top3   = []
+                pending_canvas = None
+                print("  [Back] Redrawing.")
+            elif letter_canvases:
                 letter_canvases.pop()
-                recognised_chars = recognised_chars[:-1] if recognised_chars else []
+                recognised_chars = recognised_chars[:-1]
                 current_idx      = max(0, current_idx - 1)
-                current_canvas   = np.zeros((BOX_SIZE, BOX_SIZE, 3),
-                                            dtype=np.uint8)
-                prev_pt          = None
-                pt_buffer.clear()
+                current_canvas   = np.zeros((CANVAS_SIZE, CANVAS_SIZE, 3), dtype=np.uint8)
+                prev_canvas_pt   = None
+                smoother.reset()
                 show_result      = False
-                print("  [Redo] Last letter removed.")
+                print("  [Undo] Last letter removed.")
             else:
-                # Clear current canvas
-                current_canvas = np.zeros((BOX_SIZE, BOX_SIZE, 3),
-                                          dtype=np.uint8)
-                prev_pt = None; pt_buffer.clear()
+                current_canvas = np.zeros((CANVAS_SIZE, CANVAS_SIZE, 3), dtype=np.uint8)
+                prev_canvas_pt = None
+                smoother.reset()
 
-        elif key == ord("s"):    # S — recognise all + save
+        elif key == ord("s") and not waiting_choice:
             if letter_canvases:
                 result_text = "".join(recognised_chars)
                 show_result = True
-                print(f"\n{'='*45}")
-                print(f"  RESULT: {result_text}")
-                print(f"{'='*45}\n")
-
-                # Save combined canvas
+                print(f"\n{'='*40}\n  RESULT: {result_text}\n{'='*40}\n")
                 os.makedirs(SAVE_DIR, exist_ok=True)
-                ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-                combined_path = os.path.join(
-                    SAVE_DIR, f"air_drawing_{ts}.png"
-                )
-                # Save individual letter canvases as a strip
+                ts   = datetime.now().strftime("%Y%m%d_%H%M%S")
+                path = os.path.join(SAVE_DIR, f"drawing_{ts}.png")
                 strip = np.hstack([
                     cv2.resize(c, (BOX_SIZE, BOX_SIZE))
                     for c, _, _ in letter_canvases
                 ])
-                cv2.imwrite(combined_path, strip)
-                print(f"  Saved → {combined_path}")
+                cv2.imwrite(path, strip)
+                print(f"  Saved -> {path}")
 
-        elif key == ord("c"):    # C — clear all
+        elif key == ord("c"):
             letter_canvases  = []
             recognised_chars = []
             current_idx      = 0
-            current_canvas   = np.zeros((BOX_SIZE, BOX_SIZE, 3),
-                                        dtype=np.uint8)
-            prev_pt          = None
-            pt_buffer.clear()
+            current_canvas   = np.zeros((CANVAS_SIZE, CANVAS_SIZE, 3), dtype=np.uint8)
+            prev_canvas_pt   = None
+            smoother.reset()
             result_text      = ""
             show_result      = False
+            waiting_choice   = False
+            waiting_manual   = False
+            pending_top3     = []
+            pending_canvas   = None
             print("[OK] Cleared.")
 
     cap.release()

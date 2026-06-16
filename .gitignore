@@ -4,9 +4,10 @@ Text Recognition Dataset/
 emnist_data/
 Advanced Handwriting Dataset/
 
-# Models
+# Models (exclude large ones but keep personal model)
 *.onnx
 *.onnx.data
+!my_style_cnn.onnx
 
 # Environment
 venv/
@@ -16,3 +17,4 @@ venv/
 *.zip
 *.parquet
 *.ubyte
+venv311/
